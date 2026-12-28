@@ -77,11 +77,13 @@ textarea{width:100%;height:150px;background:none;color:inherit;border:1px solid 
   <h2>Safety</h2>
   <div class="row"><label for="cap">Top speed for the app, mph</label><input id="cap" type="number" inputmode="decimal" min="0.6" max="3.1" step="0.1" style="width:110px"></div>
   <p class="soft">The app will not speed the belt up past this. Your remote still can.</p>
+  <label class="row" style="justify-content:flex-start;min-height:46px"><input id="auto" type="checkbox" style="width:24px;min-height:24px;accent-color:var(--teal)"> Stop the belt if no steps are counted for 30 seconds</label>
 
   <details><summary>Pad data, for checking</summary>
     <p>Last packet: <code id="raw">none yet</code></p>
     <p class="soft">The app can stop the belt and change its speed while it is moving. It cannot start it. Keep the remote within reach: Bluetooth can drop, and the remote still works when it does.</p>
     <p>Last command: <code id="cmd">none yet</code></p>
+    <p>Speed changes, newest first:</p><pre id="trail" style="white-space:pre-wrap;font-size:14px">none yet</pre>
     <p class="soft">Version <span id="ver"></span></p>
   </details>
 </main>
@@ -118,13 +120,16 @@ function continues(w,o,now){
   const gap=(now-w.end)/1000;
   return gap<1800&&o.s>=w.s&&o.steps>=w.steps&&o.m>=w.m&&o.s-w.s<=gap+10;
 }
-// Speeds are whole tenths of a mph. The pad counts 0.1 mph as 0.16 km/h, sent as 16.
+// Speeds are whole tenths of a mph. The pad works in 0.01 km/h and appears to cut off fractions
+// (it reports 3.1 mph as 498, not 499), so round commands up or they land 0.1 mph low.
+const UNIT=16.0934,PADMAX=498;
+const toPad=t=>Math.min(PADMAX,Math.ceil(t*UNIT)),fromPad=x=>Math.round(x/UNIT);
 const MIN=6,MAX=31,JUMP=5;
 // Next target: never outside 0.6 to 3.1 mph. Speeding up also stops at the chosen top speed
 // and at 0.5 mph above the belt's real speed. Slowing down is never blocked by the top speed.
 function nextSpeed(base,delta,actual,cap){return Math.max(MIN,delta>0?Math.min(MAX,cap,actual+JUMP,base+delta):Math.min(MAX,base+delta))}
 if(typeof document!=='undefined'){
-const V=3;
+const V=4;
 const $=i=>document.getElementById(i),MI=1609.344,KEY='pad.walks',GOAL='pad.goal';
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
 const store=(k,x)=>{try{localStorage.setItem(k,JSON.stringify(x));return true}catch{$('note').textContent='This browser is not letting the app save. Copy the CSV before you close it.';return false}};
@@ -160,8 +165,8 @@ function onData(v){
   $('raw').textContent=[...new Uint8Array(v.buffer,v.byteOffset,v.byteLength)].map(b=>b.toString(16).padStart(2,'0')).join(' ').toUpperCase();
   let o;try{o=decode(v)}catch{say('Got a packet this app cannot read. See the pad data at the bottom.');return}
   live={...live,...o};lastPacket=now;
-  if(stopping&&!live.kmh){stopping=false;say('Stopped. Your walk is saved.')}
-  drawLive();drawCtl();
+  if(stopping&&!live.kmh){stopping=false;say(stoppedMsg)}
+  watchSteps(now);drawLive();drawCtl();
   if(!live.s){if(dirty){dirty=false;store(KEY,walks);drawToday();drawWalks()}return}   // pad reset its totals
   let w=walks[walks.length-1],fresh=!continues(w,live,now);
   if(fresh){w={start:now-live.s*1000,end:now,s:0,m:0,steps:0,kcal:0};walks.push(w)}
@@ -191,7 +196,7 @@ async function open(){
 }
 /* ---- control: stop and speed only. Nothing here can send Start (0x07). ---- */
 const CAP='pad.cap';
-let cap=Math.round(Math.max(MIN,Math.min(MAX,+load(CAP,20)||20))),cp=null,waiting=null,target=0,targetAt=0,stopping=false,queue=Promise.resolve(),speedQueued=false;
+let cap=Math.round(Math.max(MIN,Math.min(MAX,+load(CAP,20)||20))),cp=null,waiting=null,settle,trail=[],auto=load('pad.auto',true)!==false,seenSteps=-1,stepAt=0,warned=false,target=0,targetAt=0,stopping=false,queue=Promise.resolve(),speedQueued=false;
 const RESULT={1:'ok',2:'not supported',3:'invalid value',4:'failed',5:'not permitted'};
 const heardReply=e=>{const v=e.target?.value;if(!v)return;const b=v instanceof DataView?new Uint8Array(v.buffer,v.byteOffset,v.byteLength):new Uint8Array(v.buffer??v);
   if(b[0]===0x80&&waiting?.op===b[1])waiting.done(b[2])};
@@ -211,13 +216,13 @@ async function command(bytes){
 }
 const inLine=f=>{const p=queue.then(f);queue=p.catch(()=>{});return p};
 async function takeControl(s){
-  cp=null;stopping=false;queue=Promise.resolve();speedQueued=false;
+  cp=null;stopping=false;stepAt=0;warned=false;queue=Promise.resolve();speedQueued=false;
   const c=await s.getCharacteristic(CTRL);
   c.addEventListener('characteristicvaluechanged',heardReply);await c.startNotifications();
   cp=c;const n=await inLine(()=>send([0]));
   if(n>1)throw new Error(RESULT[n]||'code '+n);
 }
-const actual=()=>Math.round(live.kmh*100/16);
+const actual=()=>fromPad(live.kmh*100);
 const canSpeed=()=>!!cp&&!stopping&&live.kmh>0&&Date.now()-lastPacket<3000;
 function drawCtl(){
   $('ctl').hidden=!cp;document.body.classList.toggle('has-ctl',!!cp);
@@ -227,17 +232,21 @@ function drawCtl(){
 }
 function speed(d){
   if(!canSpeed())return;
+  stepAt=Date.now();if(warned){warned=false;say('Carrying on.')}
   target=nextSpeed(Date.now()-targetAt<4000?target:actual(),d,actual(),cap);targetAt=Date.now();drawCtl();
   if(speedQueued)return;speedQueued=true;
   inLine(async()=>{
     speedQueued=false;if(!canSpeed())return;           // belt stopped, or Stop was tapped, while this waited
-    const x=target*16,n=await command([2,x&255,x>>8]);
+    const want=target,x=toPad(want),n=await command([2,x&255,x>>8]);
     if(n>1){targetAt=0;say(`The pad refused that speed (${RESULT[n]||'code '+n}).`)}
+    clearTimeout(settle);settle=setTimeout(()=>{if(stopping||!cp)return;
+      trail.unshift(`asked ${(want/10).toFixed(1)} (sent ${x}), belt at ${(live.kmh*1000/MI).toFixed(1)} (${Math.round(live.kmh*100)})`);trail.length=Math.min(trail.length,8);$('trail').textContent=trail.join('\n')},3500);
     if(n===0&&!stopping)say('The pad did not confirm that speed change. Check the belt, and use the remote if it looks wrong.')
   }).catch(e=>{targetAt=0;say(`Speed change failed (${why(e)}). Use the remote.`)}).finally(drawCtl);
 }
-let stopId=0;
-async function stop(){
+let stopId=0,stoppedMsg='';
+async function stop(done='Stopped. Your walk is saved.'){
+  stoppedMsg=done;
   const id=++stopId,from=live.kmh,MOVING='THE BELT IS STILL MOVING. Use the remote, or step off to the side and switch the pad off.';
   stopping=true;targetAt=0;drawCtl();say('Stopping.');
   waiting?.done(0);                                    // do not wait behind an unanswered speed command
@@ -248,7 +257,16 @@ async function stop(){
   let err=await send1();if(err&&cp)err=await send1();
   if(err&&id===stopId&&stopping){stopping=false;say(`STOP FAILED (${err}). Use the remote, or step off to the side and switch the pad off.`);drawCtl()}
 }
-$('stop').onclick=stop;
+$('stop').onclick=()=>stop();
+// Nobody walking: the pad only counts steps when someone is on it. Warn at 20 s without one, stop at 30 s.
+function watchSteps(now){
+  if(!cp||!live.kmh||live.steps!==seenSteps||!stepAt){
+    seenSteps=live.steps;stepAt=now;if(warned){warned=false;if(live.kmh&&!stopping)say('Steps detected. Carrying on.')}return}
+  if(!auto||stopping)return;
+  const idle=(now-stepAt)/1000;
+  if(idle>=30){stepAt=now;warned=false;stop('Stopped because no steps were counted for 30 seconds.')}
+  else if(idle>=20){warned=true;say(`No steps counted. Stopping in ${Math.ceil(30-idle)}. Tap a speed button to keep going.`)}
+}
 document.querySelectorAll('#ctl [data-d]').forEach(b=>b.onclick=()=>speed(+b.dataset.d));
 async function dropped(){
   live.kmh=0;cp=null;stopping=false;waiting?.done(0);drawLive();drawCtl();store(KEY,walks);
@@ -276,6 +294,7 @@ $('connect').onclick=async()=>{
   }
   busy=false;$('connect').disabled=false;
 };
+$('auto').checked=auto;$('auto').onchange=e=>{auto=e.target.checked;stepAt=Date.now();warned=false;store('pad.auto',auto)};
 $('cap').value=(cap/10).toFixed(1);
 $('cap').onchange=e=>{cap=Math.round(Math.max(MIN,Math.min(MAX,e.target.value*10||20)));e.target.value=(cap/10).toFixed(1);store(CAP,cap);drawCtl()};
 $('goal').value=goal;
