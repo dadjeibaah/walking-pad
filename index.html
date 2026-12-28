@@ -68,6 +68,7 @@ textarea{width:100%;height:150px;background:none;color:inherit;border:1px solid 
   <details><summary>Pad data, for checking</summary>
     <p>Last packet: <code id="raw">none yet</code></p>
     <p class="soft">This app only listens. It never sends the pad start, stop or speed commands, so keep using the remote.</p>
+    <p class="soft">Version 2</p>
   </details>
 </main>
 <script>
@@ -145,9 +146,17 @@ async function awake(){
   try{navigator.bluetooth.setScreenDimEnabled?.(true)}catch{}
   try{lock=await navigator.wakeLock?.request('screen')}catch{}
 }
+// Bluefy rejects numeric IDs such as 0x1826, so always pass full UUID strings.
+const uuid=x=>`0000${x}-0000-1000-8000-00805f9b34fb`,FTMS=uuid('1826'),DATA=uuid('2acd');
+let step='';
+// Bluefy may reject with a bare number or an object that has no message.
+const why=e=>e==null?'no details given':typeof e!=='object'?String(e):[e.name,e.message].filter(Boolean).join(': ')||JSON.stringify(e);
+const heard=e=>{const v=e.target?.value;if(v)onData(v instanceof DataView?v:new DataView(v.buffer??v,v.byteOffset??0,v.byteLength))};
 async function open(){
-  const s=await(await device.gatt.connect()).getPrimaryService(0x1826),c=await s.getCharacteristic(0x2ACD);
-  c.addEventListener('characteristicvaluechanged',e=>onData(e.target.value));
+  step='connecting to the pad';const g=await device.gatt.connect();
+  step='finding the fitness service';const s=await g.getPrimaryService(FTMS);
+  step='finding the treadmill data';const c=await s.getCharacteristic(DATA);
+  step='subscribing to live data';c.addEventListener('characteristicvaluechanged',heard);
   await c.startNotifications();
   $('connect').textContent='Disconnect';say('Connected. Start the belt with your remote.');awake();
 }
@@ -167,13 +176,13 @@ $('connect').onclick=async()=>{
   if(!navigator.bluetooth){say('This browser has no Bluetooth access. Open this page in the Bluefy app.');return}
   $('connect').disabled=true;
   try{
-    say('Choose URTM063 from the list.');
-    const d=await navigator.bluetooth.requestDevice({filters:[{services:[0x1826]},{namePrefix:'URTM'}],optionalServices:[0x1826]});
+    step='opening the device list';say('Choose URTM063 from the list.');
+    const d=await navigator.bluetooth.requestDevice({filters:[{services:[FTMS]},{namePrefix:'URTM'}],optionalServices:[FTMS]});
     if(d!==device){device=d;d.addEventListener('gattserverdisconnected',dropped)}
     say('Connecting.');busy=true;await open();wanted=true;
   }catch(e){
     device?.gatt?.connected&&device.gatt.disconnect();
-    say(e.name==='NotFoundError'?'No pad chosen. Switch the pad off and on, close nRF Connect and the UREVO app, then try again.':'Could not connect: '+e.message);
+    say(step==='opening the device list'&&(e?.name==='NotFoundError'||/cancel/i.test(why(e)))?'No pad chosen. Switch the pad off and on, close nRF Connect and the UREVO app, then try again.':`Failed while ${step} (${why(e)}).`);
   }
   busy=false;$('connect').disabled=false;
 };
