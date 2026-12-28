@@ -120,16 +120,18 @@ function continues(w,o,now){
   const gap=(now-w.end)/1000;
   return gap<1800&&o.s>=w.s&&o.steps>=w.steps&&o.m>=w.m&&o.s-w.s<=gap+10;
 }
-// Speeds are whole tenths of a mph. The pad works in 0.01 km/h and appears to cut off fractions
-// (it reports 3.1 mph as 498, not 499), so round commands up or they land 0.1 mph low.
+// Speeds are whole tenths of a mph (t). The pad takes 0.01 km/h but lands low: measured on a URTM063,
+// 113 gives 0.6 mph, 129 0.7, 145 0.8, 161 0.9, 178 1.0, 242 1.4. That fits it cutting the command down to
+// a whole 0.1 km/h and then to a whole 0.1 mph. So send the value for the next tenth up, kept just under
+// the point where the pad would really move up to it.
 const UNIT=16.0934,PADMAX=498;
-const toPad=t=>Math.min(PADMAX,Math.ceil(t*UNIT)),fromPad=x=>Math.round(x/UNIT);
+const toPad=t=>Math.min(PADMAX,Math.ceil((t+1)*UNIT),10*Math.ceil((t+1)*UNIT/10)-1),fromPad=x=>Math.round(x/UNIT);
 const MIN=6,MAX=31,JUMP=5;
 // Next target: never outside 0.6 to 3.1 mph. Speeding up also stops at the chosen top speed
 // and at 0.5 mph above the belt's real speed. Slowing down is never blocked by the top speed.
 function nextSpeed(base,delta,actual,cap){return Math.max(MIN,delta>0?Math.min(MAX,cap,actual+JUMP,base+delta):Math.min(MAX,base+delta))}
 if(typeof document!=='undefined'){
-const V=4;
+const V=5;
 const $=i=>document.getElementById(i),MI=1609.344,KEY='pad.walks',GOAL='pad.goal';
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
 const store=(k,x)=>{try{localStorage.setItem(k,JSON.stringify(x));return true}catch{$('note').textContent='This browser is not letting the app save. Copy the CSV before you close it.';return false}};
