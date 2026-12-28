@@ -8,3 +8,4 @@ A one-page web app that shows live stats and saves walks from a Bluetooth walkin
 - Walks are stored in the browser (`localStorage`). Nothing is uploaded.
 - On iPhone, open it in the Bluefy browser, because Safari has no Web Bluetooth.
 - Everything is in `index.html`. There is no build step.
+- If the connection drops while the belt is moving, the pad keeps running. The app sounds an alarm and keeps trying to reconnect, but only the remote or power switch can stop the belt.

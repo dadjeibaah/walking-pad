@@ -44,6 +44,9 @@ textarea{width:100%;height:150px;background:none;color:inherit;border:1px solid 
 #ctl button{min-height:54px;font-size:18px;padding:0;touch-action:manipulation}
 #stop{grid-column:1/-1;background:#b3261e;color:#fff;border:0;min-height:68px!important;font-size:24px!important}
 .has-ctl main{padding-bottom:240px}
+#lost{position:fixed;inset:auto 0 0;background:#b3261e;color:#fff;padding:18px 18px calc(18px + env(safe-area-inset-bottom));text-align:center;font-size:18px}
+#lost[hidden]{display:none}#lost b{display:block;font-size:28px;line-height:1.1}#lost p{margin:8px auto 14px;max-width:34em}
+#lost button{width:100%;max-width:680px;min-height:56px;background:#fff;color:#7d1510;border:0}
 #new{display:none;width:100%;margin-top:12px;background:#fff;color:#10201d}
 </style>
 </head>
@@ -81,7 +84,7 @@ textarea{width:100%;height:150px;background:none;color:inherit;border:1px solid 
 
   <details><summary>Pad data, for checking</summary>
     <p>Last packet: <code id="raw">none yet</code></p>
-    <p class="soft">The app can stop the belt and change its speed while it is moving. It cannot start it. Keep the remote within reach: Bluetooth can drop, and the remote still works when it does.</p>
+    <p class="soft">The app can stop the belt and change its speed while it is moving. It cannot start it. Keep the remote within reach: if Bluetooth drops, this pad keeps running and only the remote or its power switch can stop it.</p>
     <p>Last command: <code id="cmd">none yet</code></p>
     <p>Speed changes, newest first:</p><pre id="trail" style="white-space:pre-wrap;font-size:14px">none yet</pre>
     <p class="soft">Version <span id="ver"></span></p>
@@ -92,6 +95,7 @@ textarea{width:100%;height:150px;background:none;color:inherit;border:1px solid 
   <button data-d="-5">−0.5</button><button data-d="-1">−0.1</button><button data-d="1">+0.1</button><button data-d="5">+0.5</button>
   <button id="stop">Stop</button>
 </div></section>
+<section id="lost" role="alert" hidden><b>Belt may still be running</b><p>The app lost the pad and cannot stop it. Use the remote, or step off to the side and switch the pad off.</p><button id="safe">The belt has stopped</button></section>
 <script>
 // Decode an FTMS Treadmill Data (0x2ACD) packet. Little-endian; the flags say which fields follow.
 function decode(v){
@@ -131,7 +135,7 @@ const MIN=6,MAX=31,JUMP=5;
 // and at 0.5 mph above the belt's real speed. Slowing down is never blocked by the top speed.
 function nextSpeed(base,delta,actual,cap){return Math.max(MIN,delta>0?Math.min(MAX,cap,actual+JUMP,base+delta):Math.min(MAX,base+delta))}
 if(typeof document!=='undefined'){
-const V=5;
+const V=6;
 const $=i=>document.getElementById(i),MI=1609.344,KEY='pad.walks',GOAL='pad.goal';
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
 const store=(k,x)=>{try{localStorage.setItem(k,JSON.stringify(x));return true}catch{$('note').textContent='This browser is not letting the app save. Copy the CSV before you close it.';return false}};
@@ -143,8 +147,17 @@ const clock=s=>(s>=3600?Math.floor(s/3600)+':'+String(Math.floor(s/60)%60).padSt
 const sum=(d,k)=>walks.reduce((a,w)=>a+(day(w.start)===d?w[k]:0),0);
 const el=(t,x)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;return e};
 
+// The pad keeps running when Bluetooth drops, so losing it while the belt moves is an alarm, not a status line.
+let unknown=false,audio,beeps;
+function beep(){try{const t=audio.currentTime;[0,.22,.44].forEach(d=>{const o=audio.createOscillator(),g=audio.createGain();o.type='square';o.frequency.value=880;g.gain.value=.25;o.connect(g).connect(audio.destination);o.start(t+d);o.stop(t+d+.14)})}catch{}}
+function alarm(on){
+  if(on===!$('lost').hidden)return;
+  $('lost').hidden=!on;clearInterval(beeps);
+  if(on){let n=0;beep();beeps=setInterval(()=>++n<20?beep():clearInterval(beeps),1500)}
+}
+$('safe').onclick=()=>{alarm(false);unknown=false;drawLive()};
 function drawLive(){
-  $('mph').textContent=(live.kmh*1000/MI).toFixed(1);$('time').textContent=clock(live.s);
+  $('mph').textContent=unknown?'?':(live.kmh*1000/MI).toFixed(1);$('time').textContent=clock(live.s);
   $('dist').textContent=(live.m/MI).toFixed(2);$('steps').textContent=live.steps.toLocaleString();$('kcal').textContent=live.kcal;
 }
 function drawToday(){
@@ -166,7 +179,7 @@ function onData(v){
   const now=Date.now();
   $('raw').textContent=[...new Uint8Array(v.buffer,v.byteOffset,v.byteLength)].map(b=>b.toString(16).padStart(2,'0')).join(' ').toUpperCase();
   let o;try{o=decode(v)}catch{say('Got a packet this app cannot read. See the pad data at the bottom.');return}
-  live={...live,...o};lastPacket=now;
+  live={...live,...o};lastPacket=now;unknown=false;alarm(false);
   if(stopping&&!live.kmh){stopping=false;say(stoppedMsg)}
   watchSteps(now);drawLive();drawCtl();
   if(!live.s){if(dirty){dirty=false;store(KEY,walks);drawToday();drawWalks()}return}   // pad reset its totals
@@ -187,7 +200,7 @@ let step='';
 const why=e=>e==null?'no details given':typeof e!=='object'?String(e):[e.name,e.message].filter(Boolean).join(': ')||JSON.stringify(e);
 const heard=e=>{const v=e.target?.value;if(v)onData(v instanceof DataView?v:new DataView(v.buffer??v,v.byteOffset??0,v.byteLength))};
 async function open(){
-  step='connecting to the pad';const g=await device.gatt.connect();
+  step='connecting to the pad';const g=await Promise.race([device.gatt.connect(),new Promise((_,no)=>setTimeout(()=>no(new Error('timed out')),10000))]);
   step='finding the fitness service';const s=await g.getPrimaryService(FTMS);
   step='finding the treadmill data';const c=await s.getCharacteristic(DATA);
   step='subscribing to live data';c.addEventListener('characteristicvaluechanged',heard);
@@ -271,19 +284,24 @@ function watchSteps(now){
 }
 document.querySelectorAll('#ctl [data-d]').forEach(b=>b.onclick=()=>speed(+b.dataset.d));
 async function dropped(){
+  const moving=live.kmh>0||unknown;if(moving){unknown=true;alarm(true)}
   live.kmh=0;cp=null;stopping=false;waiting?.done(0);drawLive();drawCtl();store(KEY,walks);
   if(!wanted||busy)return;
   busy=true;
-  for(let i=1;i<=4&&wanted;i++){
-    say(`Connection lost. Reconnecting, try ${i} of 4.`);
-    await new Promise(r=>setTimeout(r,i*1500));
+  const tries=moving?40:4;                               // keep trying for minutes if the belt was running
+  for(let i=1;i<=tries&&wanted;i++){
+    say(`Connection lost. Reconnecting, try ${i} of ${tries}.`);
+    await new Promise(r=>setTimeout(r,Math.min(i,2)*1500));if(!wanted)break;
     try{await open();busy=false;return}catch{}
   }
-  busy=false;wanted=false;$('connect').textContent='Connect';say('Connection lost. Your walk is saved. Tap Connect to pick it up again.');
+  busy=false;if(!wanted)return;wanted=false;$('connect').textContent='Connect';say('Connection lost. Your walk is saved. Tap Connect to pick it up again.');
 }
 $('connect').onclick=async()=>{
-  if(wanted){wanted=false;device?.gatt.disconnect();$('connect').textContent='Connect';say('Disconnected. The belt keeps its current state.');try{lock?.release()}catch{}return}
+  if(wanted){
+    if(live.kmh>0){say('Stop the belt first, then disconnect.');return}   // never let go of a moving belt
+    wanted=false;device?.gatt.disconnect();$('connect').textContent='Connect';say('Disconnected.');try{lock?.release()}catch{}return}
   if(!navigator.bluetooth){say('This browser has no Bluetooth access. Open this page in the Bluefy app.');return}
+  try{audio??=new(window.AudioContext||window.webkitAudioContext)();audio.resume()}catch{}   // sound must be unlocked by a tap
   $('connect').disabled=true;
   try{
     step='opening the device list';say('Choose URTM063 from the list.');
@@ -307,7 +325,7 @@ $('copy').onclick=async()=>{
   catch{const a=$('csv');a.hidden=false;a.value=t;a.select();$('note').textContent='Copy the text below.'}
 };
 document.addEventListener('visibilitychange',()=>{if(document.hidden)store(KEY,walks);else{drawToday();if(wanted)awake()}});
-setInterval(()=>{if(wanted&&!busy&&live.kmh&&Date.now()-lastPacket>6000){live.kmh=0;drawLive();say('No data from the pad for a few seconds. Use the remote.')}if(cp)drawCtl()},1000);
+setInterval(()=>{if(wanted&&!busy&&live.kmh&&Date.now()-lastPacket>6000){live.kmh=0;unknown=true;alarm(true);drawLive();say('No data from the pad for a few seconds.')}if(cp)drawCtl()},1000);
 $('ver').textContent=V;
 // Browsers can keep an old copy for minutes, so ask the server which version is current.
 fetch(location.pathname+'?t='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{const n=+(t.match(/const V=(\d+)/)||[])[1];if(n>V){$('new').style.display='block';$('new').onclick=()=>location.replace(location.pathname+'?v='+n)}}).catch(()=>{});
