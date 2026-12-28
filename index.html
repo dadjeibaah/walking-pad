@@ -37,11 +37,20 @@ li b{display:block}li button{font-size:14px;color:var(--bad);flex:none}
 details{border-top:1px solid var(--line);margin:28px 0 40px;padding-top:12px}summary{cursor:pointer;min-height:44px;font-weight:600}
 code,textarea{font:14px/1.5 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
 textarea{width:100%;height:150px;background:none;color:inherit;border:1px solid var(--line);border-radius:8px;padding:8px}
+/* controls stay in reach at the bottom while connected */
+#ctl{position:fixed;inset:auto 0 0;background:var(--bg);border-top:1px solid var(--line);padding:10px 14px calc(12px + env(safe-area-inset-bottom))}
+#ctl[hidden]{display:none}#ctl>div{max-width:680px;margin:auto;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+#ctl p{grid-column:1/-1;margin:0;text-align:center}
+#ctl button{min-height:54px;font-size:18px;padding:0;touch-action:manipulation}
+#stop{grid-column:1/-1;background:#b3261e;color:#fff;border:0;min-height:68px!important;font-size:24px!important}
+.has-ctl main{padding-bottom:240px}
+#new{display:none;width:100%;margin-top:12px;background:#fff;color:#10201d}
 </style>
 </head>
 <body>
 <section class="top" id="belt"><div>
   <div class="bar"><h1>Walking pad</h1><button id="connect">Connect</button></div>
+  <button id="new">New version ready. Tap to update.</button>
   <p id="msg" role="status">Turn the pad on, then tap Connect.</p>
   <div id="speed"><span id="mph">0.0</span><small>mph</small></div>
   <dl class="stats">
@@ -65,12 +74,22 @@ textarea{width:100%;height:150px;background:none;color:inherit;border:1px solid 
   <p id="note" class="soft" role="status">Walks are saved only in this browser. Copy the CSV now and then as a backup.</p>
   <textarea id="csv" hidden readonly aria-label="Walks as CSV"></textarea>
 
+  <h2>Safety</h2>
+  <div class="row"><label for="cap">Top speed for the app, mph</label><input id="cap" type="number" inputmode="decimal" min="0.6" max="3.1" step="0.1" style="width:110px"></div>
+  <p class="soft">The app will not speed the belt up past this. Your remote still can.</p>
+
   <details><summary>Pad data, for checking</summary>
     <p>Last packet: <code id="raw">none yet</code></p>
-    <p class="soft">This app only listens. It never sends the pad start, stop or speed commands, so keep using the remote.</p>
-    <p class="soft">Version 2</p>
+    <p class="soft">The app can stop the belt and change its speed while it is moving. It cannot start it. Keep the remote within reach: Bluetooth can drop, and the remote still works when it does.</p>
+    <p>Last command: <code id="cmd">none yet</code></p>
+    <p class="soft">Version <span id="ver"></span></p>
   </details>
 </main>
+<section id="ctl" aria-label="Belt controls" hidden><div>
+  <p id="hint" class="soft"></p>
+  <button data-d="-5">−0.5</button><button data-d="-1">−0.1</button><button data-d="1">+0.1</button><button data-d="5">+0.5</button>
+  <button id="stop">Stop</button>
+</div></section>
 <script>
 // Decode an FTMS Treadmill Data (0x2ACD) packet. Little-endian; the flags say which fields follow.
 function decode(v){
@@ -99,7 +118,13 @@ function continues(w,o,now){
   const gap=(now-w.end)/1000;
   return gap<1800&&o.s>=w.s&&o.steps>=w.steps&&o.m>=w.m&&o.s-w.s<=gap+10;
 }
+// Speeds are whole tenths of a mph. The pad counts 0.1 mph as 0.16 km/h, sent as 16.
+const MIN=6,MAX=31,JUMP=5;
+// Next target: never outside 0.6 to 3.1 mph. Speeding up also stops at the chosen top speed
+// and at 0.5 mph above the belt's real speed. Slowing down is never blocked by the top speed.
+function nextSpeed(base,delta,actual,cap){return Math.max(MIN,delta>0?Math.min(MAX,cap,actual+JUMP,base+delta):Math.min(MAX,base+delta))}
 if(typeof document!=='undefined'){
+const V=3;
 const $=i=>document.getElementById(i),MI=1609.344,KEY='pad.walks',GOAL='pad.goal';
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
 const store=(k,x)=>{try{localStorage.setItem(k,JSON.stringify(x));return true}catch{$('note').textContent='This browser is not letting the app save. Copy the CSV before you close it.';return false}};
@@ -134,8 +159,10 @@ function onData(v){
   const now=Date.now();
   $('raw').textContent=[...new Uint8Array(v.buffer,v.byteOffset,v.byteLength)].map(b=>b.toString(16).padStart(2,'0')).join(' ').toUpperCase();
   let o;try{o=decode(v)}catch{say('Got a packet this app cannot read. See the pad data at the bottom.');return}
-  live={...live,...o};lastPacket=now;drawLive();
-  if(!live.s)return;
+  live={...live,...o};lastPacket=now;
+  if(stopping&&!live.kmh){stopping=false;say('Stopped. Your walk is saved.')}
+  drawLive();drawCtl();
+  if(!live.s){if(dirty){dirty=false;store(KEY,walks);drawToday();drawWalks()}return}   // pad reset its totals
   let w=walks[walks.length-1],fresh=!continues(w,live,now);
   if(fresh){w={start:now-live.s*1000,end:now,s:0,m:0,steps:0,kcal:0};walks.push(w)}
   const moved=live.s!==w.s||live.steps!==w.steps;
@@ -147,7 +174,7 @@ async function awake(){
   try{lock=await navigator.wakeLock?.request('screen')}catch{}
 }
 // Bluefy rejects numeric IDs such as 0x1826, so always pass full UUID strings.
-const uuid=x=>`0000${x}-0000-1000-8000-00805f9b34fb`,FTMS=uuid('1826'),DATA=uuid('2acd');
+const uuid=x=>`0000${x}-0000-1000-8000-00805f9b34fb`,FTMS=uuid('1826'),DATA=uuid('2acd'),CTRL=uuid('2ad9');
 let step='';
 // Bluefy may reject with a bare number or an object that has no message.
 const why=e=>e==null?'no details given':typeof e!=='object'?String(e):[e.name,e.message].filter(Boolean).join(': ')||JSON.stringify(e);
@@ -159,9 +186,72 @@ async function open(){
   step='subscribing to live data';c.addEventListener('characteristicvaluechanged',heard);
   await c.startNotifications();
   $('connect').textContent='Disconnect';say('Connected. Start the belt with your remote.');awake();
+  try{await takeControl(s)}catch(e){cp=null;say(`Connected, but the pad did not allow app control (${why(e)}). Use the remote.`)}
+  drawCtl();
 }
+/* ---- control: stop and speed only. Nothing here can send Start (0x07). ---- */
+const CAP='pad.cap';
+let cap=Math.round(Math.max(MIN,Math.min(MAX,+load(CAP,20)||20))),cp=null,waiting=null,target=0,targetAt=0,stopping=false,queue=Promise.resolve(),speedQueued=false;
+const RESULT={1:'ok',2:'not supported',3:'invalid value',4:'failed',5:'not permitted'};
+const heardReply=e=>{const v=e.target?.value;if(!v)return;const b=v instanceof DataView?new Uint8Array(v.buffer,v.byteOffset,v.byteLength):new Uint8Array(v.buffer??v);
+  if(b[0]===0x80&&waiting?.op===b[1])waiting.done(b[2])};
+// Send one command and wait for the pad's reply. Resolves to a result code, or 0 if no reply came.
+async function send(bytes){
+  const c=cp;if(!c)throw new Error('not connected');
+  let timer;const reply=new Promise(done=>{waiting={op:bytes[0],done};timer=setTimeout(()=>done(0),2500)});
+  const data=new Uint8Array(bytes);
+  try{await(c.writeValueWithResponse?c.writeValueWithResponse(data):c.writeValue(data));const n=await reply;
+    $('cmd').textContent=[...data].map(b=>b.toString(16).padStart(2,'0')).join(' ').toUpperCase()+', '+(RESULT[n]||(n?'code '+n:'no reply'));return n}
+  finally{clearTimeout(timer);waiting=null}
+}
+async function command(bytes){
+  let n=await send(bytes);
+  if(n===5&&await send([0])===1)n=await send(bytes);   // control was lost: ask again, once
+  return n;
+}
+const inLine=f=>{const p=queue.then(f);queue=p.catch(()=>{});return p};
+async function takeControl(s){
+  cp=null;stopping=false;queue=Promise.resolve();speedQueued=false;
+  const c=await s.getCharacteristic(CTRL);
+  c.addEventListener('characteristicvaluechanged',heardReply);await c.startNotifications();
+  cp=c;const n=await inLine(()=>send([0]));
+  if(n>1)throw new Error(RESULT[n]||'code '+n);
+}
+const actual=()=>Math.round(live.kmh*100/16);
+const canSpeed=()=>!!cp&&!stopping&&live.kmh>0&&Date.now()-lastPacket<3000;
+function drawCtl(){
+  $('ctl').hidden=!cp;document.body.classList.toggle('has-ctl',!!cp);
+  const ok=canSpeed(),a=actual();
+  document.querySelectorAll('#ctl [data-d]').forEach(b=>{const d=+b.dataset.d;b.disabled=!ok||(d>0?a>=cap:a<=MIN)});
+  $('hint').textContent=stopping?'Stopping.':ok?(Date.now()-targetAt<4000&&target!==a?`Going to ${(target/10).toFixed(1)} mph`:'Change speed, mph'):'Start the belt with the remote to change speed.';
+}
+function speed(d){
+  if(!canSpeed())return;
+  target=nextSpeed(Date.now()-targetAt<4000?target:actual(),d,actual(),cap);targetAt=Date.now();drawCtl();
+  if(speedQueued)return;speedQueued=true;
+  inLine(async()=>{
+    speedQueued=false;if(!canSpeed())return;           // belt stopped, or Stop was tapped, while this waited
+    const x=target*16,n=await command([2,x&255,x>>8]);
+    if(n>1){targetAt=0;say(`The pad refused that speed (${RESULT[n]||'code '+n}).`)}
+    if(n===0&&!stopping)say('The pad did not confirm that speed change. Check the belt, and use the remote if it looks wrong.')
+  }).catch(e=>{targetAt=0;say(`Speed change failed (${why(e)}). Use the remote.`)}).finally(drawCtl);
+}
+let stopId=0;
+async function stop(){
+  const id=++stopId,from=live.kmh,MOVING='THE BELT IS STILL MOVING. Use the remote, or step off to the side and switch the pad off.';
+  stopping=true;targetAt=0;drawCtl();say('Stopping.');
+  waiting?.done(0);                                    // do not wait behind an unanswered speed command
+  const send1=()=>inLine(()=>command([8,1])).then(n=>n>1?RESULT[n]||'code '+n:'',why);
+  // Trust the belt, not the reply. The clock starts at the tap: warn after 2 s and send Stop again.
+  setTimeout(()=>{if(id===stopId&&stopping&&cp&&live.kmh>0&&live.kmh>=from){say(MOVING);waiting?.done(0);send1()}},2000);
+  setTimeout(()=>{if(id===stopId&&stopping&&live.kmh>0){stopping=false;say(MOVING);drawCtl()}},8000);
+  let err=await send1();if(err&&cp)err=await send1();
+  if(err&&id===stopId&&stopping){stopping=false;say(`STOP FAILED (${err}). Use the remote, or step off to the side and switch the pad off.`);drawCtl()}
+}
+$('stop').onclick=stop;
+document.querySelectorAll('#ctl [data-d]').forEach(b=>b.onclick=()=>speed(+b.dataset.d));
 async function dropped(){
-  live.kmh=0;drawLive();store(KEY,walks);
+  live.kmh=0;cp=null;stopping=false;waiting?.done(0);drawLive();drawCtl();store(KEY,walks);
   if(!wanted||busy)return;
   busy=true;
   for(let i=1;i<=4&&wanted;i++){
@@ -186,6 +276,8 @@ $('connect').onclick=async()=>{
   }
   busy=false;$('connect').disabled=false;
 };
+$('cap').value=(cap/10).toFixed(1);
+$('cap').onchange=e=>{cap=Math.round(Math.max(MIN,Math.min(MAX,e.target.value*10||20)));e.target.value=(cap/10).toFixed(1);store(CAP,cap);drawCtl()};
 $('goal').value=goal;
 $('goal').onchange=e=>{goal=Math.max(100,+e.target.value||5000);e.target.value=goal;store(GOAL,goal);drawToday()};
 $('copy').onclick=async()=>{
@@ -194,7 +286,10 @@ $('copy').onclick=async()=>{
   catch{const a=$('csv');a.hidden=false;a.value=t;a.select();$('note').textContent='Copy the text below.'}
 };
 document.addEventListener('visibilitychange',()=>{if(document.hidden)store(KEY,walks);else{drawToday();if(wanted)awake()}});
-setInterval(()=>{if(wanted&&!busy&&live.kmh&&Date.now()-lastPacket>6000){live.kmh=0;drawLive();say('No data from the pad for a few seconds.')}},2000);
+setInterval(()=>{if(wanted&&!busy&&live.kmh&&Date.now()-lastPacket>6000){live.kmh=0;drawLive();say('No data from the pad for a few seconds. Use the remote.')}if(cp)drawCtl()},1000);
+$('ver').textContent=V;
+// Browsers can keep an old copy for minutes, so ask the server which version is current.
+fetch(location.pathname+'?t='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{const n=+(t.match(/const V=(\d+)/)||[])[1];if(n>V){$('new').style.display='block';$('new').onclick=()=>location.replace(location.pathname+'?v='+n)}}).catch(()=>{});
 // Belt texture moves at the pad's speed.
 let y=0,t0=0;
 if(!matchMedia('(prefers-reduced-motion:reduce)').matches)requestAnimationFrame(function f(t){const dt=Math.min(.1,(t-t0)/1000);t0=t;if(live.kmh){y=(y+live.kmh*45*dt)%62;$('belt').style.backgroundPositionY=y+'px'}requestAnimationFrame(f)});
