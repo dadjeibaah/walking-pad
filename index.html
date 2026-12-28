@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Walking pad</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#101716);--ink:light-dark(#10201d,#eef6f4);--soft:light-dark(#566a66,#a0b5b0);--line:light-dark(#d5dfdc,#2b3835);--teal:light-dark(#1f7f6d,#53c4ab);--on:light-dark(#fff,#08201b);--bad:light-dark(#b3261e,#ff9a90)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,.top>div{max-width:680px;margin:auto;padding:0 18px}
+h2{font-size:21px;line-height:1.2;margin:34px 0 10px}
+button,input{font:inherit;min-height:46px;border-radius:10px;border:1px solid var(--line);background:none;color:inherit;padding:0 16px}
+button{font-weight:600;cursor:pointer}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--teal);outline-offset:2px}
+button:disabled{opacity:.5}
+.soft{color:var(--soft);font-size:14px}
+/* live area: the pad's black belt, moving at the real speed */
+.top{background:#191c1c repeating-linear-gradient(#191c1c 0 58px,#222727 58px 62px);color:#fff;padding:18px 0 22px}
+.bar{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.bar h1{font-size:18px;margin:0}
+.bar button{background:#53c4ab;color:#08201b;border:0}
+#msg{min-height:24px;margin:10px 0 0;color:#cfdcd9;font-size:15px}
+#speed{font-size:clamp(92px,32vw,170px);font-weight:700;line-height:1;letter-spacing:-.04em;margin-top:14px}
+#speed small{font-size:22px;letter-spacing:0;font-weight:500;margin-left:8px}
+.stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 20px;margin:18px 0 0}
+.stats div{border-top:1px solid #4c5654;padding-top:8px}
+.stats dt{font-size:14px;color:#b9c8c5}.stats dd{margin:0;font-size:32px;font-weight:650;line-height:1.15}
+.goal{height:14px;border-radius:7px;background:var(--line);overflow:hidden}.goal i{display:block;height:100%;background:var(--teal)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+#goal{width:110px;font-size:16px}
+#week{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;align-items:end;height:170px;text-align:center;font-size:13px}
+#week i{display:block;background:var(--teal);border-radius:4px 4px 0 0;margin-top:3px}
+ul{list-style:none;margin:0;padding:0}li{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--line);padding:10px 0}
+li b{display:block}li button{font-size:14px;color:var(--bad);flex:none}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}
+details{border-top:1px solid var(--line);margin:28px 0 40px;padding-top:12px}summary{cursor:pointer;min-height:44px;font-weight:600}
+code,textarea{font:14px/1.5 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+textarea{width:100%;height:150px;background:none;color:inherit;border:1px solid var(--line);border-radius:8px;padding:8px}
+</style>
+</head>
+<body>
+<section class="top" id="belt"><div>
+  <div class="bar"><h1>Walking pad</h1><button id="connect">Connect</button></div>
+  <p id="msg" role="status">Turn the pad on, then tap Connect.</p>
+  <div id="speed"><span id="mph">0.0</span><small>mph</small></div>
+  <dl class="stats">
+    <div><dt>Time</dt><dd id="time">0:00</dd></div>
+    <div><dt>Distance (mi)</dt><dd id="dist">0.00</dd></div>
+    <div><dt>Steps</dt><dd id="steps">0</dd></div>
+    <div><dt>Calories (pad estimate)</dt><dd id="kcal">0</dd></div>
+  </dl>
+</div></section>
+<main>
+  <h2>Today</h2>
+  <div class="row"><p id="today" style="margin:0 0 8px"></p><label class="soft">Step goal <input id="goal" type="number" inputmode="numeric" min="100" step="100"></label></div>
+  <div class="goal"><i id="fill" style="width:0"></i></div>
+
+  <h2>Steps, last 7 days</h2>
+  <div id="week"></div>
+
+  <h2>Walks</h2>
+  <ul id="walks"></ul>
+  <div class="actions"><button id="copy">Copy walks as CSV</button></div>
+  <p id="note" class="soft" role="status">Walks are saved only in this browser. Copy the CSV now and then as a backup.</p>
+  <textarea id="csv" hidden readonly aria-label="Walks as CSV"></textarea>
+
+  <details><summary>Pad data, for checking</summary>
+    <p>Last packet: <code id="raw">none yet</code></p>
+    <p class="soft">This app only listens. It never sends the pad start, stop or speed commands, so keep using the remote.</p>
+  </details>
+</main>
+<script>
+// Decode an FTMS Treadmill Data (0x2ACD) packet. Little-endian; the flags say which fields follow.
+function decode(v){
+  const f=v.getUint16(0,true),o={};let p=2;
+  const take=n=>{if(p+n>v.byteLength)throw new RangeError('short packet');let x=0;for(let i=0;i<n;i++)x+=v.getUint8(p+i)*2**(8*i);p+=n;return x};
+  const has=b=>f>>b&1;
+  if(!has(0))o.kmh=take(2)/100;
+  if(has(1))take(2);            // average speed
+  if(has(2))o.m=take(3);        // metres; this pad counts in 0.01 mile steps
+  if(has(3))take(4);            // incline, ramp angle
+  if(has(4))take(4);            // elevation gain
+  if(has(5))take(1);            // pace
+  if(has(6))take(1);            // average pace
+  if(has(7)){o.kcal=take(2);take(3);if(o.kcal===65535)o.kcal=0}
+  if(has(8))take(1);            // heart rate
+  if(has(9))take(1);            // metabolic equivalent
+  if(has(10))o.s=take(2);       // elapsed seconds
+  if(has(11))take(2);           // remaining time
+  if(has(12))take(4);           // force, power
+  if(has(13))o.steps=take(3);   // step count
+  return o;
+}
+// Is this reading a continuation of the last saved walk (e.g. after a dropped connection)?
+function continues(w,o,now){
+  if(!w)return false;
+  const gap=(now-w.end)/1000;
+  return gap<1800&&o.s>=w.s&&o.steps>=w.steps&&o.m>=w.m&&o.s-w.s<=gap+10;
+}
+if(typeof document!=='undefined'){
+const $=i=>document.getElementById(i),MI=1609.344,KEY='pad.walks',GOAL='pad.goal';
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const store=(k,x)=>{try{localStorage.setItem(k,JSON.stringify(x));return true}catch{$('note').textContent='This browser is not letting the app save. Copy the CSV before you close it.';return false}};
+let walks=load(KEY,[]),goal=load(GOAL,5000),device,live={kmh:0,m:0,s:0,kcal:0,steps:0},lastSave=0,dirty=false,lastPacket=0,wanted=false,busy=false,lock;
+if(!Array.isArray(walks))walks=[];
+const say=t=>$('msg').textContent=t;
+const day=t=>{const d=new Date(t);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const clock=s=>(s>=3600?Math.floor(s/3600)+':'+String(Math.floor(s/60)%60).padStart(2,'0'):Math.floor(s/60))+':'+String(s%60).padStart(2,'0');
+const sum=(d,k)=>walks.reduce((a,w)=>a+(day(w.start)===d?w[k]:0),0);
+const el=(t,x)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;return e};
+
+function drawLive(){
+  $('mph').textContent=(live.kmh*1000/MI).toFixed(1);$('time').textContent=clock(live.s);
+  $('dist').textContent=(live.m/MI).toFixed(2);$('steps').textContent=live.steps.toLocaleString();$('kcal').textContent=live.kcal;
+}
+function drawToday(){
+  const d=day(Date.now()),n=sum(d,'steps');
+  $('today').textContent=n.toLocaleString()+' steps, '+(sum(d,'m')/MI).toFixed(2)+' mi, '+clock(sum(d,'s'));
+  $('fill').style.width=Math.min(100,n/goal*100)+'%';
+  const days=[...Array(7)].map((_,i)=>{const t=new Date();t.setHours(12);t.setDate(t.getDate()-6+i);return{t,n:sum(day(t),'steps')}}),max=Math.max(1,...days.map(x=>x.n));
+  $('week').replaceChildren(...days.map(x=>{const c=el('div',x.n?x.n.toLocaleString():''),b=el('i');b.style.height=Math.max(x.n?3:1,x.n/max*115)+'px';c.append(b,x.t.toLocaleDateString(undefined,{weekday:'short'}));return c}));
+}
+function drawWalks(){
+  $('walks').replaceChildren(...(walks.length?[...walks].reverse().slice(0,50).map(w=>{
+    const li=el('li'),t=el('div'),b=el('button','Delete');
+    t.append(el('b',new Date(w.start).toLocaleString(undefined,{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})),el('span',`${(w.m/MI).toFixed(2)} mi, ${w.steps.toLocaleString()} steps, ${clock(w.s)}`));
+    b.onclick=()=>{if(b.textContent==='Delete'){b.textContent='Tap to confirm';setTimeout(()=>b.textContent='Delete',3000);return}walks=walks.filter(x=>x!==w);store(KEY,walks);drawWalks();drawToday()};
+    li.append(t,b);return li}):[el('li','No walks yet. Your first one appears here once the belt has been moving.')]));
+  $('copy').disabled=!walks.length;
+}
+function onData(v){
+  const now=Date.now();
+  $('raw').textContent=[...new Uint8Array(v.buffer,v.byteOffset,v.byteLength)].map(b=>b.toString(16).padStart(2,'0')).join(' ').toUpperCase();
+  let o;try{o=decode(v)}catch{say('Got a packet this app cannot read. See the pad data at the bottom.');return}
+  live={...live,...o};lastPacket=now;drawLive();
+  if(!live.s)return;
+  let w=walks[walks.length-1],fresh=!continues(w,live,now);
+  if(fresh){w={start:now-live.s*1000,end:now,s:0,m:0,steps:0,kcal:0};walks.push(w)}
+  const moved=live.s!==w.s||live.steps!==w.steps;
+  if(moved)dirty=true,Object.assign(w,{end:now,s:live.s,m:live.m,steps:live.steps,kcal:live.kcal});
+  if(fresh||dirty&&(live.kmh===0||now-lastSave>5000)){lastSave=now;dirty=false;store(KEY,walks);drawToday();drawWalks()}
+}
+async function awake(){
+  try{navigator.bluetooth.setScreenDimEnabled?.(true)}catch{}
+  try{lock=await navigator.wakeLock?.request('screen')}catch{}
+}
+async function open(){
+  const s=await(await device.gatt.connect()).getPrimaryService(0x1826),c=await s.getCharacteristic(0x2ACD);
+  c.addEventListener('characteristicvaluechanged',e=>onData(e.target.value));
+  await c.startNotifications();
+  $('connect').textContent='Disconnect';say('Connected. Start the belt with your remote.');awake();
+}
+async function dropped(){
+  live.kmh=0;drawLive();store(KEY,walks);
+  if(!wanted||busy)return;
+  busy=true;
+  for(let i=1;i<=4&&wanted;i++){
+    say(`Connection lost. Reconnecting, try ${i} of 4.`);
+    await new Promise(r=>setTimeout(r,i*1500));
+    try{await open();busy=false;return}catch{}
+  }
+  busy=false;wanted=false;$('connect').textContent='Connect';say('Connection lost. Your walk is saved. Tap Connect to pick it up again.');
+}
+$('connect').onclick=async()=>{
+  if(wanted){wanted=false;device?.gatt.disconnect();$('connect').textContent='Connect';say('Disconnected. The belt keeps its current state.');try{lock?.release()}catch{}return}
+  if(!navigator.bluetooth){say('This browser has no Bluetooth access. Open this page in the Bluefy app.');return}
+  $('connect').disabled=true;
+  try{
+    say('Choose URTM063 from the list.');
+    const d=await navigator.bluetooth.requestDevice({filters:[{services:[0x1826]},{namePrefix:'URTM'}],optionalServices:[0x1826]});
+    if(d!==device){device=d;d.addEventListener('gattserverdisconnected',dropped)}
+    say('Connecting.');busy=true;await open();wanted=true;
+  }catch(e){
+    device?.gatt?.connected&&device.gatt.disconnect();
+    say(e.name==='NotFoundError'?'No pad chosen. Switch the pad off and on, close nRF Connect and the UREVO app, then try again.':'Could not connect: '+e.message);
+  }
+  busy=false;$('connect').disabled=false;
+};
+$('goal').value=goal;
+$('goal').onchange=e=>{goal=Math.max(100,+e.target.value||5000);e.target.value=goal;store(GOAL,goal);drawToday()};
+$('copy').onclick=async()=>{
+  const t='start,end,seconds,miles,steps,calories\n'+walks.map(w=>[new Date(w.start).toISOString(),new Date(w.end).toISOString(),w.s,(w.m/MI).toFixed(2),w.steps,w.kcal].join()).join('\n');
+  try{await navigator.clipboard.writeText(t);$('note').textContent='Copied '+walks.length+(walks.length===1?' walk.':' walks.')}
+  catch{const a=$('csv');a.hidden=false;a.value=t;a.select();$('note').textContent='Copy the text below.'}
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)store(KEY,walks);else{drawToday();if(wanted)awake()}});
+setInterval(()=>{if(wanted&&!busy&&live.kmh&&Date.now()-lastPacket>6000){live.kmh=0;drawLive();say('No data from the pad for a few seconds.')}},2000);
+// Belt texture moves at the pad's speed.
+let y=0,t0=0;
+if(!matchMedia('(prefers-reduced-motion:reduce)').matches)requestAnimationFrame(function f(t){const dt=Math.min(.1,(t-t0)/1000);t0=t;if(live.kmh){y=(y+live.kmh*45*dt)%62;$('belt').style.backgroundPositionY=y+'px'}requestAnimationFrame(f)});
+drawLive();drawToday();drawWalks();
+}
+</script>
+</body>
+</html>
